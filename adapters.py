@@ -1,6 +1,7 @@
 """Transport and text model contracts for the pilot."""
 import json
 import re
+import socket
 from pathlib import Path
 from typing import Protocol
 from urllib.error import HTTPError
@@ -12,7 +13,16 @@ MAX_OUTPUT = 360
 
 
 class TransportError(Exception):
-    pass
+    def __init__(self, category="unknown"):
+        super().__init__()
+        self.category = category
+
+
+def telegram_error(code):
+    return {
+        400: "bad_request", 401: "authentication", 403: "forbidden",
+        404: "endpoint_or_token", 409: "polling_conflict", 429: "rate_limit",
+    }.get(code, "upstream" if type(code) is int and 500 <= code < 600 else "rejected")
 
 
 class ModelError(Exception):
@@ -46,7 +56,18 @@ def post_json(url, body, timeout, error_type, headers=None):
         if not isinstance(result, dict):
             raise ValueError()
         return result
-    except (OSError, ValueError, HTTPError):
+    except HTTPError as error:
+        if error_type is TransportError:
+            raise TransportError(telegram_error(error.code)) from None
+        raise error_type() from None
+    except OSError as error:
+        if error_type is TransportError:
+            category = "timeout" if isinstance(getattr(error, "reason", error), (TimeoutError, socket.timeout)) else "network"
+            raise TransportError(category) from None
+        raise error_type() from None
+    except ValueError:
+        if error_type is TransportError:
+            raise TransportError("invalid_response") from None
         raise error_type() from None
 
 
@@ -58,37 +79,53 @@ class Telegram:
 
     def call(self, method, body, timeout=10):
         result = post_json(self.base + method, body, timeout, TransportError)
+        if result.get("ok") is False:
+            code = result.get("error_code")
+            raise TransportError(telegram_error(code if type(code) is int else None))
         if result.get("ok") is not True or "result" not in result:
-            raise TransportError()
+            raise TransportError("invalid_response")
         return result["result"]
 
     def identity(self):
         bot = self.call("getMe", {})
+        if (not isinstance(bot, dict) or type(bot.get("id")) is not int
+                or not isinstance(bot.get("username"), str) or not bot["username"]):
+            raise TransportError("invalid_response")
         if bot.get("can_read_all_group_messages", False):
-            raise ValueError()
+            raise TransportError("privacy_mode_disabled")
         return bot["id"], bot["username"]
+
+    def check_polling(self):
+        info = self.call("getWebhookInfo", {})
+        if not isinstance(info, dict) or not isinstance(info.get("url"), str):
+            raise TransportError("invalid_response")
+        if info["url"]:
+            raise TransportError("webhook_active")
 
     def allowed_groups(self, groups, bot_id):
         allowed = set()
         for chat in groups:
             try:
                 member = self.call("getChatMember", {"chat_id": chat, "user_id": bot_id})
-                if member.get("status") == "member":
+                if isinstance(member, dict) and member.get("status") == "member":
                     allowed.add(chat)
             except TransportError:
                 continue
         return allowed
 
     def updates(self, offset):
-        return self.call("getUpdates", {
+        result = self.call("getUpdates", {
             "offset": offset, "timeout": 15, "limit": 25,
             "allowed_updates": ["message", "my_chat_member"]
         }, timeout=22)
+        if not isinstance(result, list):
+            raise TransportError("invalid_response")
+        return result
 
     def send(self, payload):
         result = self.call("sendMessage", payload)
         if not isinstance(result, dict) or not isinstance(result.get("message_id"), int):
-            raise TransportError()
+            raise TransportError("invalid_response")
 
 
 class FixtureTelegram:

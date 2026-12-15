@@ -8,8 +8,10 @@ import os
 from pathlib import Path
 import re
 import signal
+import sqlite3
 import sys
 import threading
+import time
 import unicodedata
 
 from cryptography.fernet import Fernet
@@ -25,10 +27,17 @@ LOCAL_COMMANDS = {*COMMANDS, "memory"}
 BAD_OUTPUT = re.compile(r"\b(?:کیر|کسکش|جنده|کص|گوه|کثافت|هرزه|کون|حرومزاده)\b")
 
 
+class ConfigError(ValueError):
+    pass
+
+
 def number(name, default, minimum=1):
-    value = int(os.getenv(name, default))
+    try:
+        value = int(os.getenv(name, default))
+    except ValueError:
+        raise ConfigError(name) from None
     if value < minimum:
-        raise ValueError()
+        raise ConfigError(name)
     return value
 
 
@@ -48,12 +57,17 @@ class Config:
 
     @classmethod
     def load(cls, fixture):
-        groups = {int(value) for value in os.getenv(
-            "TEST_GROUP_IDS", "-100100" if fixture else ""
-        ).split(",") if value.strip()}
+        try:
+            groups = {int(value) for value in os.getenv(
+                "TEST_GROUP_IDS", "-100100" if fixture else ""
+            ).split(",") if value.strip()}
+        except ValueError:
+            raise ConfigError("TEST_GROUP_IDS") from None
         alias = os.getenv("BOT_ALIAS", "پسته").strip()
-        if len(alias) > 40 or any(chat >= 0 for chat in groups):
-            raise ValueError()
+        if any(chat >= 0 for chat in groups):
+            raise ConfigError("TEST_GROUP_IDS")
+        if len(alias) > 40:
+            raise ConfigError("BOT_ALIAS")
         return cls(number("OWNER_ID", 101 if fixture else ""), groups, alias,
                    Path(os.getenv("DB_PATH", "data/pilot.sqlite3")),
                    number("USER_PER_MINUTE", 5), number("USER_PER_DAY", 30),
@@ -144,6 +158,7 @@ class Pilot:
         self.bot_id, self.username, self.groups = bot_id, username, groups
         self.stop = threading.Event()
         self.worker_failed = False
+        self.owner_filter_reported = False
 
     def ingest(self, batch):
         ids, events = [], {}
@@ -166,6 +181,17 @@ class Pilot:
             event = classify(update, self.bot_id, self.username, self.config, self.groups)
             if event:
                 events[uid] = event
+            elif not self.owner_filter_reported:
+                msg = update.get("message")
+                if isinstance(msg, dict):
+                    chat = msg.get("chat") or {}
+                    author = msg.get("from") or {}
+                    if (chat.get("type") == "private" and author.get("is_bot") is False
+                            and isinstance(msg.get("text"), str)
+                            and (chat.get("id") != self.config.owner
+                                 or author.get("id") != self.config.owner)):
+                        LOG.info("telegram_input_ignored reason=owner_only")
+                        self.owner_filter_reported = True
         self.store.ingest(ids, events)
 
     def work_once(self):
@@ -200,8 +226,8 @@ class Pilot:
         try:
             self.telegram.send(payload)
             self.store.delivered(job["id"], True)
-        except TransportError:
-            LOG.warning("telegram_delivery_unconfirmed")
+        except TransportError as error:
+            LOG.warning("telegram_delivery_unconfirmed category=%s", error.category)
             self.store.delivered(job["id"], False)
         return True
 
@@ -210,8 +236,8 @@ class Pilot:
             while not self.stop.is_set():
                 if not self.work_once():
                     self.stop.wait(0.5)
-        except Exception:
-            LOG.error("worker_stopped")
+        except Exception as error:
+            LOG.error("worker_stopped category=%s", failure_category(error))
             self.worker_failed = True
             self.stop.set()
 
@@ -228,14 +254,27 @@ class Pilot:
             return
         worker = threading.Thread(target=self.worker)
         worker.start()
+        ready = False
+        last_error = None
+        last_report = 0.0
+        LOG.info("pilot_not_ready stage=polling reason=awaiting_first_poll")
         try:
             while not self.stop.is_set():
                 try:
                     batch = self.telegram.updates(self.store.offset())
-                    if isinstance(batch, list) and not self.stop.is_set():
+                    if not self.stop.is_set():
                         self.ingest(batch)
-                except TransportError:
-                    LOG.warning("telegram_poll_unavailable")
+                        if not ready:
+                            LOG.info("pilot_ready stage=polling")
+                            ready = True
+                            last_error = None
+                except TransportError as error:
+                    now = time.monotonic()
+                    if ready or error.category != last_error or now - last_report >= 60:
+                        LOG.warning("telegram_poll_unavailable status=not_ready category=%s",
+                                    error.category)
+                        last_error, last_report = error.category, now
+                    ready = False
                     self.stop.wait(3)
         finally:
             self.stop.set()
@@ -244,47 +283,88 @@ class Pilot:
             raise RuntimeError()
 
 
+def failure_category(error):
+    if isinstance(error, TransportError):
+        return error.category
+    if isinstance(error, BlockingIOError):
+        return "instance_locked"
+    if isinstance(error, sqlite3.Error):
+        return "database_error"
+    if isinstance(error, OSError):
+        return "filesystem_error"
+    if isinstance(error, ValueError):
+        return "invalid_value"
+    return "internal_error"
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--fixture", type=Path, help="Replay synthetic Bot API batches offline")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     os.umask(0o077)
+    stage = "configuration"
+    LOG.info("pilot_starting stage=%s", stage)
     try:
         config = Config.load(args.fixture)
         mode = os.getenv("MODEL_MODE", "mock")
         if mode not in {"mock", "compatible"} or (args.fixture and mode != "mock"):
-            raise ValueError()
+            raise ConfigError("MODEL_MODE")
         key = os.getenv("DATA_KEY", "").encode()
-        Fernet(key)
+        try:
+            Fernet(key)
+        except ValueError:
+            raise ConfigError("DATA_KEY") from None
         model = MockModel()
         if mode == "compatible":
             if "CALL_BUDGET_UNITS" not in os.environ:
-                raise ValueError()
-            model = CompatibleTextModel(
-                os.getenv("MODEL_ENDPOINT", ""), os.getenv("MODEL_KEY", ""),
-                os.getenv("MODEL_NAME", ""), number("MODEL_MAX_TOKENS", 180))
+                raise ConfigError("CALL_BUDGET_UNITS")
+            try:
+                model = CompatibleTextModel(
+                    os.getenv("MODEL_ENDPOINT", ""), os.getenv("MODEL_KEY", ""),
+                    os.getenv("MODEL_NAME", ""), number("MODEL_MAX_TOKENS", 180))
+            except ConfigError:
+                raise
+            except ValueError:
+                raise ConfigError("MODEL_ENDPOINT/MODEL_KEY/MODEL_NAME") from None
+        if not args.fixture:
+            try:
+                telegram = Telegram(os.getenv("TELEGRAM_BOT_TOKEN", ""))
+            except ValueError:
+                raise ConfigError("TELEGRAM_BOT_TOKEN") from None
+        stage = "instance_lock"
         config.db.parent.mkdir(parents=True, exist_ok=True)
         with config.db.with_suffix(config.db.suffix + ".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if args.fixture:
+                stage = "fixture"
                 telegram = FixtureTelegram(args.fixture)
                 bot_id, username, groups = 99, "PilotBot", config.groups.copy()
             else:
-                telegram = Telegram(os.getenv("TELEGRAM_BOT_TOKEN", ""))
+                stage = "telegram_identity"
                 bot_id, username = telegram.identity()
+                stage = "webhook_check"
+                telegram.check_polling()
+                stage = "group_membership"
                 groups = telegram.allowed_groups(config.groups, bot_id)
                 if groups != config.groups:
                     LOG.warning("configured_groups_unavailable")
+            stage = "database"
             store = Store(config.db, key, config, bot_id)
             store.prune_destinations(config.owner, groups)
             pilot = Pilot(config, store, telegram, model, bot_id, username, groups)
             for sig in (signal.SIGTERM, signal.SIGINT):
                 signal.signal(sig, lambda *_: pilot.stop.set())
+            stage = "runtime"
             pilot.run(bool(args.fixture))
         return 0
-    except Exception:
-        LOG.error("pilot_start_or_runtime_failure")
+    except ConfigError as error:
+        LOG.error("pilot_failed status=not_ready stage=configuration category=invalid_config field=%s",
+                  error.args[0])
+        return 1
+    except Exception as error:
+        LOG.error("pilot_failed status=not_ready stage=%s category=%s", stage,
+                  failure_category(error))
         return 1
 
 

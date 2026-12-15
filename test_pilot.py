@@ -5,12 +5,16 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from unittest.mock import patch
 
 from cryptography.fernet import Fernet
 
 from adapters import SAFE_ERROR
 from store import BUDGET_ERROR, RATE_ERROR
+import bot
+from adapters import TransportError
 
 ROOT = Path(__file__).resolve().parent
 GROUP = -100100
@@ -135,6 +139,79 @@ class PilotTest(unittest.TestCase):
         self.assertIn("گرفتم چی گفتی", result["sent"][0]["text"])
         self.assertEqual(result["sent"][1]["text"], SAFE_ERROR)
         self.assertEqual(self.query("SELECT count(*) FROM usage"), [(1,)])
+
+    def run_worker(self, reply, **changes):
+        handlers = {}
+        with patch.dict(os.environ, {**self.env, "TELEGRAM_BOT_TOKEN": "999:synthetic", **changes},
+                        clear=True), patch.object(sys, "argv", ["bot.py"]), patch(
+            "bot.signal.signal", side_effect=lambda sig, handler: handlers.update({sig: handler})
+        ), patch("adapters.post_json", side_effect=lambda url, body, *_:
+                   reply(url.rsplit("/", 1)[-1], body, handlers)):
+            with self.assertLogs("pilot", level="INFO") as logs:
+                result = bot.main()
+        return result, "\n".join(logs.output)
+
+    def test_bad_configuration_and_webhook_block_startup(self):
+        def unexpected(*_):
+            self.fail("invalid configuration reached transport")
+
+        status, logs = self.run_worker(unexpected, OWNER_ID="secret-owner-marker")
+        self.assertEqual(status, 1)
+        self.assertIn("category=invalid_config field=OWNER_ID", logs)
+        self.assertNotIn("secret-owner-marker", logs)
+
+        def webhook(method, _, __):
+            result = {"id": 99, "username": "PilotBot"} if method == "getMe" else {
+                "url": "https://example.invalid/secret-webhook-marker",
+            }
+            self.assertIn(method, {"getMe", "getWebhookInfo"})
+            return {"ok": True, "result": result}
+
+        status, logs = self.run_worker(webhook)
+        self.assertEqual(status, 1)
+        self.assertIn("stage=webhook_check category=webhook_active", logs)
+        self.assertNotIn("secret-webhook-marker", logs)
+        self.assertNotIn("pilot_ready", logs)
+
+    def test_worker_poll_conflict_recovers_filters_owner_and_reports_delivery(self):
+        attempted_delivery = threading.Event()
+        attempts = []
+        polls = 0
+
+        def telegram(method, body, handlers):
+            nonlocal polls
+            if method == "getMe":
+                result = {"id": 99, "username": "PilotBot"}
+            elif method == "getWebhookInfo":
+                result = {"url": ""}
+            elif method == "getUpdates":
+                polls += 1
+                if polls == 1:
+                    return {"ok": False, "error_code": 409, "description": "secret-description"}
+                if polls == 2:
+                    result = [message(1, "private-marker", chat=847239, user=847239),
+                              message(2, "/privacy", chat=101)]
+                else:
+                    self.assertTrue(attempted_delivery.wait(5))
+                    handlers[bot.signal.SIGTERM]()
+                    result = []
+            elif method == "sendMessage":
+                attempts.append(body)
+                attempted_delivery.set()
+                raise TransportError("timeout")
+            else:
+                self.fail("unexpected Telegram method")
+            return {"ok": True, "result": result}
+
+        status, logs = self.run_worker(telegram, TEST_GROUP_IDS="")
+        self.assertEqual(status, 0)
+        self.assertEqual([item["chat_id"] for item in attempts], [101])
+        self.assertIn("category=polling_conflict", logs)
+        self.assertIn("pilot_ready stage=polling", logs)
+        self.assertIn("reason=owner_only", logs)
+        self.assertIn("telegram_delivery_unconfirmed category=timeout", logs)
+        for secret in ("847239", "synthetic", "private-marker", "secret-description"):
+            self.assertNotIn(secret, logs)
 
 
 if __name__ == "__main__":
